@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""
+jsonl-parser.py
+
+Converte JSON → JSONL (JSON Lines).
+
+Cenários padrão (sem flags):
+- Input = ARQUIVO .json
+    • Sem segundo argumento → gera <input>.jsonl ao lado do arquivo
+    • Output é PASTA → cria se não existir e grava dentro com o MESMO NOME BASE + .jsonl
+    • Output é ARQUIVO → cria a pasta pai se necessário e grava exatamente nesse caminho
+- Input = PASTA
+    • Output DEVE ser uma PASTA (criada se não existir)
+    • Processa todos os *.json (não recursivo) e grava .jsonl com o MESMO NOME BASE
+
+Flags novas:
+  --recursive         Varre subpastas ao processar diretórios e espelha a estrutura em out/
+  --dry-run           Apenas mostra o que faria; não escreve arquivos nem copia para o clipboard
+  --suffix SUF        Sufixo do arquivo de saída (padrão: .jsonl). Ex.: --suffix .jl
+  --quiet             Minimiza a saída (apenas erros)
+  --verbose           Aumenta a verbosidade (debug detalhado)
+
+Notas:
+  • O conteúdo convertido é copiado para o clipboard (pbcopy/xclip/pyperclip) apenas no caso de ARQUIVO único e quando não está em --dry-run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import pathlib
+import platform
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import List, Optional, Tuple, Any
+
+
+# ------------------------------
+# CLI / HELP
+# ------------------------------
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    desc = (
+        "Converte JSON → JSONL (JSON Lines).\n\n"
+        "Cenários padrão:\n"
+        "  • Input = ARQUIVO .json\n"
+        "      - Sem segundo argumento: gera <input>.jsonl ao lado do arquivo\n"
+        "      - Output é PASTA: cria se não existir e grava dentro com o MESMO NOME BASE + sufixo\n"
+        "      - Output é ARQUIVO: cria a pasta pai se necessário e grava exatamente nesse caminho\n"
+        "  • Input = PASTA\n"
+        "      - Output DEVE ser uma PASTA (criada se não existir)\n"
+        "      - Processa todos os *.json (não recursivo por padrão) e grava com o MESMO NOME BASE\n\n"
+        "Flags:\n"
+        "  --recursive   Varre subpastas ao processar diretórios e espelha a estrutura em out/\n"
+        "  --dry-run     Apenas mostra o que faria; não escreve arquivos nem copia para o clipboard\n"
+        "  --suffix SUF  Sufixo de saída para arquivos gerados (padrão: .jsonl). Ex.: --suffix .jl\n"
+        "  --quiet       Só mensagens de erro\n"
+        "  --verbose     Mensagens detalhadas (debug)\n"
+    )
+    epilog = (
+        "Exemplos:\n"
+        "  # Pasta → pasta (não recursivo)\n"
+        "  jsonl-parser.py ./data_json ./out_jsonl\n\n"
+        "  # Pasta → pasta (recursivo, sufixo .jl)\n"
+        "  jsonl-parser.py ./data_json ./out_jsonl --recursive --suffix .jl\n\n"
+        "  # Arquivo → arquivo\n"
+        "  jsonl-parser.py input.json out/result.jsonl\n\n"
+        "  # Arquivo → pasta (mantém nome base, cria pasta se preciso)\n"
+        "  jsonl-parser.py input.json ./out/\n\n"
+        "  # Arquivo → sem 2º argumento (gera ao lado)\n"
+        "  jsonl-parser.py input.json\n\n"
+        "Notas:\n"
+        "  • O conteúdo é copiado para o clipboard apenas no caso de ARQUIVO único e sem --dry-run.\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="jsonl-parser.py",
+        description=desc,
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("input", help="Arquivo .json OU pasta de entrada.")
+    parser.add_argument("output", nargs="?", help="Arquivo .jsonl OU pasta de saída. Ver descrição para regras.")
+    parser.add_argument("--recursive", action="store_true", help="Varre subpastas ao processar diretórios.")
+    parser.add_argument("--dry-run", action="store_true", help="Mostra o que seria feito, sem gravar nem copiar.")
+    parser.add_argument("--suffix", default=".jsonl", help="Sufixo de saída para arquivos gerados (padrão: .jsonl).")
+    vq = parser.add_mutually_exclusive_group()
+    vq.add_argument("--quiet", action="store_true", help="Minimiza a saída (apenas erros).")
+    vq.add_argument("--verbose", action="store_true", help="Aumenta a verbosidade (debug).")
+    return parser
+
+
+# ------------------------------
+# Options / Clipboard
+# ------------------------------
+
+@dataclass
+class Options:
+    copy_to_clipboard: bool = True
+    recursive: bool = False
+    dry_run: bool = False
+    suffix: str = ".jsonl"
+
+
+class Clipboard:
+    """Camada fina para copiar texto para o clipboard. Injetável para testes."""
+    @staticmethod
+    def copy(text: str) -> None:
+        system = platform.system()
+        if system == "Darwin":  # macOS
+            subprocess.run("pbcopy", text=True, input=text, check=True)
+        elif system == "Linux":
+            subprocess.run("xclip -selection clipboard", shell=True, text=True, input=text, check=True)
+        elif system == "Windows":
+            try:
+                import pyperclip
+            except ImportError as e:
+                raise RuntimeError("pyperclip não está instalado no Windows.") from e
+            pyperclip.copy(text)
+
+
+# ------------------------------
+# Conversor
+# ------------------------------
+
+class JSONLConverter:
+    """Conversor JSON → JSONL com regras de E/S especificadas no docstring."""
+
+    def __init__(self, options: Options | None = None, clipboard: Clipboard | None = None):
+        self.options = options or Options()
+        self.clipboard = clipboard or Clipboard()
+
+        # normaliza sufixo
+        if not self.options.suffix.startswith("."):
+            self.options.suffix = "." + self.options.suffix
+
+    # ------------- utilidades de FS -------------
+
+    @staticmethod
+    def ensure_dir(path: str) -> None:
+        os.makedirs(path, exist_ok=True)
+
+    @staticmethod
+    def is_dir_like(p: str) -> bool:
+        """Considera diretório se:
+        - path existe e é diretório
+        - termina com separador
+        - NÃO tem extensão (suffix vazio)
+        """
+        if os.path.isdir(p):
+            return True
+        if p.endswith(os.sep):
+            return True
+        return pathlib.Path(p).suffix == ""
+
+    # ------------- leitura/serialização -------------
+
+    @staticmethod
+    def load_json(path: str) -> Any:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    @staticmethod
+    def to_jsonl_lines(obj: Any) -> List[str]:
+        """Aceita dict ou list. Se for dict, embrulha em lista."""
+        if isinstance(obj, dict):
+            obj = [obj]
+        if not isinstance(obj, list):
+            raise TypeError("Conteúdo JSON deve ser objeto ou lista.")
+        return [json.dumps(item, ensure_ascii=False) for item in obj]
+
+    @staticmethod
+    def write_text(path: str, content: str) -> None:
+        JSONLConverter.ensure_dir(str(pathlib.Path(path).parent))
+        with open(path, "w", encoding="utf-8") as f:
+            if not content.endswith("\n"):
+                content += "\n"
+            f.write(content)
+
+    # ------------- regras de derivação de caminhos -------------
+
+    def derive_output_for_single_file(self, input_file: str, output_arg: Optional[str]) -> str:
+        in_path = pathlib.Path(input_file)
+        default_out = str(in_path.with_suffix(self.options.suffix))
+
+        if output_arg is None:
+            return default_out
+
+        if self.is_dir_like(output_arg):
+            self.ensure_dir(output_arg)
+            return str(pathlib.Path(output_arg) / (in_path.stem + self.options.suffix))
+
+        out_path = pathlib.Path(output_arg)
+        self.ensure_dir(str(out_path.parent))
+        return str(out_path)
+
+    # ------------- operações principais -------------
+
+    def process_one_file(self, in_file: str, out_path: str, copy_clip: bool = False) -> Tuple[bool, str]:
+        try:
+            data = self.load_json(in_file)
+        except Exception as e:
+            return False, f"[ERROR] {in_file}: falha ao ler/parsear JSON — {e}"
+
+        try:
+            lines = self.to_jsonl_lines(data)
+            content = "\n".join(lines)
+        except Exception as e:
+            return False, f"[ERROR] {in_file}: conversão para JSONL falhou — {e}"
+
+        if self.options.dry_run:
+            logging.info("[DRY-RUN] Escreveria: %s", out_path)
+            return True, f"[DRY-RUN] {in_file} → {out_path} ({len(lines)} linhas)"
+
+        try:
+            self.write_text(out_path, content)
+        except Exception as e:
+            return False, f"[ERROR] {in_file}: falha ao gravar saída — {e}"
+
+        msg = f"[OK] {in_file} → {out_path} ({len(lines)} linhas)"
+        if copy_clip and self.options.copy_to_clipboard and not self.options.dry_run:
+            try:
+                self.clipboard.copy(content)
+                logging.debug("Conteúdo também copiado para o clipboard.")
+            except Exception as e:
+                logging.warning("Não consegui copiar para o clipboard: %s", e)
+        return True, msg
+
+    def process_directory(self, in_dir: str, out_dir: str) -> Tuple[int, int]:
+        self.ensure_dir(out_dir)
+        total = 0
+        ok = 0
+
+        def iter_files():
+            if self.options.recursive:
+                for root, _, files in os.walk(in_dir):
+                    for name in files:
+                        if name.lower().endswith(".json"):
+                            yield os.path.join(root, name)
+            else:
+                for name in sorted(os.listdir(in_dir)):
+                    if name.lower().endswith(".json"):
+                        yield os.path.join(in_dir, name)
+
+        for in_path in iter_files():
+            total += 1
+            # espelha estrutura quando recursivo
+            rel_parent = os.path.relpath(os.path.dirname(in_path), in_dir)
+            out_parent = os.path.normpath(os.path.join(out_dir, rel_parent)) if self.options.recursive else out_dir
+            self.ensure_dir(out_parent)
+            out_path = os.path.join(out_parent, pathlib.Path(in_path).stem + self.options.suffix)
+            success, msg = self.process_one_file(in_path, out_path, copy_clip=False)
+            print(msg)
+            if success:
+                ok += 1
+        return ok, total
+
+
+# ------------------------------
+# Fluxo principal (CLI)
+# ------------------------------
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+
+    # logging level
+    if args.quiet:
+        logging.basicConfig(level=logging.ERROR, format="%(message)s")
+    elif args.verbose:
+        logging.basicConfig(level=logging.DEBUG, format="%(levelname)s: %(message)s")
+    else:
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    options = Options(
+        copy_to_clipboard=True,
+        recursive=bool(args.recursive),
+        dry_run=bool(args.dry_run),
+        suffix=str(args.suffix),
+    )
+
+    in_arg: str = args.input
+    out_arg: Optional[str] = args.output
+
+    converter = JSONLConverter(options=options)
+
+    if os.path.isdir(in_arg):
+        if out_arg is None:
+            print("[ERROR] Ao usar uma pasta de entrada, informe também a pasta de saída.", file=sys.stderr)
+            return 2
+        if not converter.is_dir_like(out_arg):
+            print("[ERROR] Com entrada em pasta, a saída deve ser uma pasta.", file=sys.stderr)
+            return 2
+        logging.debug("Processando diretório '%s' → '%s' (recursive=%s, dry_run=%s, suffix=%s)",
+                      in_arg, out_arg, options.recursive, options.dry_run, options.suffix)
+        ok, total = converter.process_directory(in_arg, out_arg)
+        print(f"\nResumo: {ok}/{total} arquivos processados com sucesso.")
+        return 0 if ok == total else 1
+
+    # Entrada: ARQUIVO
+    if not os.path.exists(in_arg):
+        print(f"[ERROR] Arquivo de entrada não encontrado: {in_arg}", file=sys.stderr)
+        return 2
+    if not in_arg.lower().endswith(".json"):
+        print(f"[ERROR] O arquivo de entrada deve ser .json: {in_arg}", file=sys.stderr)
+        return 2
+
+    out_path = converter.derive_output_for_single_file(in_arg, out_arg)
+    logging.debug("Processando arquivo '%s' → '%s' (dry_run=%s, suffix=%s)",
+                  in_arg, out_path, options.dry_run, options.suffix)
+    success, msg = converter.process_one_file(in_arg, out_path, copy_clip=True)
+    print(msg)
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
